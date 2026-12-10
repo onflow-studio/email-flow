@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 
-import { and, eq, gt, inArray, notInArray, sql } from "drizzle-orm";
+import { and, eq, gt, inArray, ne, notInArray, sql } from "drizzle-orm";
 
 import { embeddingsEnabled } from "@/lib/ai";
 import { applyParticipation } from "@/lib/classify/participation";
@@ -119,6 +119,12 @@ export function isWokenHistory(newest: Date | undefined, now: Date, windowDays =
   return !!newest && newest.getTime() < now.getTime() - windowDays * 86_400_000;
 }
 
+// A reply: inbound mail newer than everything the thread held. Older mail filling in (a backfill
+// meeting a thread sync already stored) is not one.
+export function isReply(newestInbound: Date | undefined, lastMessageAt: Date | null | undefined): boolean {
+  return !!newestInbound && (!lastMessageAt || newestInbound.getTime() > lastMessageAt.getTime());
+}
+
 // A queued writeback means our state is ahead of Gmail's; mirroring now would undo the user.
 async function hasPendingWriteback(db: Db | Tx, threadId: string) {
   const [row] = await db
@@ -148,7 +154,7 @@ export async function ingestThread(
   }: { classifyPriority?: number; classifyArchived?: boolean; quietOldMail?: boolean } = {},
 ): Promise<IngestResult> {
   const [existing] = await db
-    .select({ id: threads.id, bucket: threads.bucket, seenAt: threads.seenAt, starredAt: threads.starredAt, projectId: threads.projectId, trashed: threads.trashed, trashedAt: threads.trashedAt })
+    .select({ id: threads.id, bucket: threads.bucket, lastMessageAt: threads.lastMessageAt, seenAt: threads.seenAt, starredAt: threads.starredAt, projectId: threads.projectId, trashed: threads.trashed, trashedAt: threads.trashedAt })
     .from(threads)
     .where(and(eq(threads.accountId, account.id), eq(threads.gmailThreadId, gmailThreadId)));
 
@@ -347,6 +353,19 @@ export async function ingestThread(
     if (existing && insertedInbound > 0) {
       const copies = link?.groupId ? eq(threads.groupId, link.groupId) : eq(threads.id, threadId);
       await tx.update(threads).set({ snoozedUntil: now }).where(and(copies, gt(threads.snoozedUntil, now)));
+    }
+
+    // A reply brings an archived thread back, on every copy. Gmail's INBOX label only says so for the
+    // Inbox bucket; in a project or another bucket nothing else would.
+    const newestInbound = parsed.reduce<Date | undefined>((max, p) => (p.inbound && (!max || p.m.date > max) ? p.m.date : max), undefined);
+    if (existing && insertedInbound > 0 && isReply(newestInbound, existing.lastMessageAt)) {
+      const copies = link?.groupId ? eq(threads.groupId, link.groupId) : eq(threads.id, threadId);
+      const back = await tx
+        .update(threads)
+        .set({ archived: false })
+        .where(and(copies, eq(threads.archived, true), eq(threads.trashed, false), eq(threads.spam, false), ne(threads.bucket, "out")))
+        .returning({ id: threads.id, accountId: threads.accountId });
+      for (const t of back) await enqueueWriteback(tx, t);
     }
 
     // A star added or removed in Gmail stars or unstars the whole group. Gmail never stars trash or spam here.

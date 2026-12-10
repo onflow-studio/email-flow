@@ -9,7 +9,7 @@ import {
   startOfYear,
   type BackfillState,
 } from "./backfill";
-import { isWokenHistory, shouldClassify } from "./store";
+import { isReply, isWokenHistory, shouldClassify } from "./store";
 
 const now = new Date(2026, 8, 23, 12);
 
@@ -214,5 +214,20 @@ describe("isWokenHistory", () => {
 
   it("is never woken without a message date", () => {
     expect(isWokenHistory(undefined, now)).toBe(false);
+  });
+});
+
+describe("isReply", () => {
+  const last = new Date("2026-03-10T10:00:00Z");
+
+  it("inbound mail newer than the thread's last message is a reply", () => {
+    expect(isReply(new Date("2026-03-10T10:00:01Z"), last)).toBe(true);
+    expect(isReply(new Date("2026-03-11T08:00:00Z"), null)).toBe(true);
+  });
+
+  it("older mail filling in, or no inbound mail, is not", () => {
+    expect(isReply(new Date("2026-03-09T10:00:00Z"), last)).toBe(false);
+    expect(isReply(last, last)).toBe(false);
+    expect(isReply(undefined, last)).toBe(false);
   });
 });
